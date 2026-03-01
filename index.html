@@ -511,7 +511,6 @@ html,body{height:100%;font-family:'DM Sans',sans-serif;background:var(--bg);colo
     <button class="btn-login" onclick="doLogin()">
       <i class="fas fa-sign-in-alt" style="margin-right:6px"></i>Ingresar
     </button>
-    <div class="login-hint">Master: <strong>admin</strong> / <strong>admin123</strong></div>
   </div>
 </div>
 
@@ -1168,7 +1167,7 @@ function playSoundKitchen() { _customSounds.kitchen ? new Audio(_customSounds.ki
 function playSoundCobro()   { _customSounds.cobro   ? new Audio(_customSounds.cobro).play().catch(()=>_sfxCobro())   : _sfxCobro(); }
 function testSound(type)    { if(type==='cart') playSoundCart(); else if(type==='kitchen') playSoundKitchen(); else playSoundCobro(); }
 
-const MASTER_USER = { username:'admin', password:'admin123', role:'master', name:'Master Admin' };
+const MASTER_USER = { username:'admin', password:'admin2026#', role:'master', name:'Master Admin' };
 
 let restAccounts = [];
 let menuCats     = [];
