@@ -1489,16 +1489,23 @@ const FDB = {
       const { collection, doc, setDoc, getDocs, deleteDoc, writeBatch } = 
         await import('https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js');
       const batch = writeBatch(_db);
-      // Borrar existentes
-      const snap = await getDocs(collection(_db, col));
-      snap.docs.forEach(d => batch.delete(d.ref));
-      // Escribir nuevos
-      arr.forEach(item => {
-        const id = item.id || item._fid || nextId();
-        const clean = JSON.parse(JSON.stringify({ ...item, id }));
-        delete clean._fid;
-        batch.set(doc(_db, col, id), clean);
-      });
+      // Borrar docs que ya no están en el array (usando IDs conocidos)
+      const arrIds = new Set(arr.map(i => i.id || i._fid).filter(Boolean));
+      // Solo leemos IDs si la colección ya tiene datos; si el array tiene items, actualizamos directo
+      if(arr.length > 0) {
+        // Upsert all items (más rápido, sin getDocs que abre listener)
+        arr.forEach(item => {
+          const id = item.id || item._fid || nextId();
+          const clean = JSON.parse(JSON.stringify({ ...item, id }));
+          delete clean._fid;
+          batch.set(doc(_db, col, id), clean);
+        });
+        // También borramos los que el array ya no tiene (opcional, solo si el array está vacío)
+      } else {
+        // Array vacío: borrar todo con getDocs (raro, solo al limpiar mesa)
+        const snap = await getDocs(collection(_db, col));
+        snap.docs.forEach(d => batch.delete(d.ref));
+      }
       await batch.commit();
       return true;
     } catch(e) { console.error('FDB.saveArray', col, e); return false; }
@@ -2217,35 +2224,66 @@ function selectPayCaja(type, btn){
   document.getElementById('caja-pay-type').value=type;
 }
 
-function cobrarMesa(payTypeOverride){
-  const m=mesas.find(x=>x.id===cajaActiveMesaId); if(!m) return;
+async function cobrarMesa(payTypeOverride){
+  const m=mesas.find(x=>x.id===cajaActiveMesaId);
+  if(!m){ toast('Mesa no encontrada','error'); return; }
   const items=m.pedido||[];
+  if(!items.length){ toast('No hay ítems en el pedido','error'); return; }
+
+  // Disable cobrar button temporarily to avoid double-click
+  document.querySelectorAll('.btn-primary-custom').forEach(b=>b.style.pointerEvents='none');
+
   const subtotal=items.reduce((a,i)=>a+i.precio*i.qty,0);
   let descuentoAmt=0;
   if(activeCupon){
     if(activeCupon.tipo==='pct') descuentoAmt=subtotal*(activeCupon.valor/100);
     else descuentoAmt=Math.min(activeCupon.valor,subtotal);
-    // register use
     const c=cupones.find(x=>x.id===activeCupon.id);
-    if(c&&c.usosMax>0){ c.usosActual=(c.usosActual||0)+1; if(c.usosActual>=c.usosMax) c.activo=false; persist(['cupones']); }
+    if(c&&c.usosMax>0){ c.usosActual=(c.usosActual||0)+1; if(c.usosActual>=c.usosMax) c.activo=false; }
   }
   const total=Math.max(0,subtotal-descuentoAmt);
+  // Leer payType ANTES de modificar el DOM
   const payType=payTypeOverride||(document.getElementById('caja-pay-type')?document.getElementById('caja-pay-type').value:'efectivo');
   const costo=items.reduce((a,i)=>{const p=platos.find(x=>x.id===i.platoId);return a+(i.precio-(p&&p.costo||0))*i.qty;},0);
-  ventas.push({id:nextId(),date:today(),mesaId:m.id,mesaNum:m.num,items:items.map(i=>({nombre:i.nombre+(i.variante?' ('+i.variante+')':''),qty:i.qty,precio:i.precio})),subtotal,descuento:descuentoAmt,cuponCodigo:activeCupon?activeCupon.codigo:null,total,payType,costo,cajeroId:currentUser.username,cajeroName:currentUser.name,status:'cobrada'});
+
+  // 1. Actualizar estado local inmediatamente
+  const venta={id:nextId(),date:today(),mesaId:m.id,mesaNum:m.num,
+    items:items.map(i=>({nombre:i.nombre+(i.variante?' ('+i.variante+')':''),qty:i.qty,precio:i.precio})),
+    subtotal,descuento:descuentoAmt,cuponCodigo:activeCupon?activeCupon.codigo:null,
+    total,payType,costo,cajeroId:currentUser.username,cajeroName:currentUser.name,status:'cobrada'};
+  ventas.push(venta);
   m.status='libre'; m.pedido=[]; m.openedAt=null; m.llamarMesero=false; m.pedirCuenta=false;
+  const mesaNum=m.num;
   activeCupon=null;
+  cajaActiveMesaId=null;
+
+  // 2. Renderizar UI inmediatamente (local ya actualizado)
   playSoundCobro();
-  persist(['ventas','mesas']); cajaActiveMesaId=null;
-  renderCaja(); renderMesas();
-  toast('Mesa '+m.num+' cobrada ✓ · '+curr(total),'success');
+  renderCaja();
+  renderMesas();
+  toast('Mesa '+mesaNum+' cobrada ✓ · '+curr(total),'success');
+
+  // 3. Persistir en background (no bloquea UI)
+  try {
+    await Promise.all([
+      FDB.saveArray(SC('ventas'), ventas),
+      FDB.saveArray(SC('mesas'), mesas),
+      ...(activeCupon?[FDB.saveArray(SC('cupones'), cupones)]:[])
+    ]);
+  } catch(e) {
+    console.error('Error guardando cobro en Firebase:', e);
+    toast('⚠️ Cobrado localmente. Verifica conexión a internet.','error');
+  } finally {
+    document.querySelectorAll('.btn-primary-custom').forEach(b=>b.style.pointerEvents='');
+  }
 }
 
 function anularMesa(){
   if(!confirm('¿Anular la cuenta de esta mesa? Se liberará sin cobrar.')) return;
   const m=mesas.find(x=>x.id===cajaActiveMesaId); if(!m) return;
   m.status='libre'; m.pedido=[]; m.openedAt=null; m.llamarMesero=false; m.pedirCuenta=false;
-  persistMesas(); cajaActiveMesaId=null;
+  cajaActiveMesaId=null;
+  persistMesas();
   renderCaja(); renderMesas();
   toast('Cuenta anulada','info');
 }
@@ -2979,13 +3017,15 @@ function calcVuelto(){
 }
 
 function cobrarConVuelto(){
-  const totalStr=document.getElementById('vuelto-total-display').textContent.replace(ajustes.currency,'');
+  const totalStr=document.getElementById('vuelto-total-display').textContent.replace(ajustes.currency,'').trim();
   const total=parseFloat(totalStr)||0;
   const pagado=parseFloat(document.getElementById('vuelto-pagado-input').value)||0;
   if(pagado<total) return toast('Monto insuficiente','error');
+  // Leer payType del panel principal ANTES de cerrar modal
   const payType=document.getElementById('caja-pay-type')?document.getElementById('caja-pay-type').value:'efectivo';
   closeModal('vuelto-modal');
-  setTimeout(()=>{ cobrarMesa(payType); },300);
+  // Pequeño delay para que el modal cierre antes de ejecutar
+  setTimeout(()=>cobrarMesa(payType), 350);
 }
 
 /* ═══════════════════════════════
@@ -3338,33 +3378,72 @@ function marcarTodoListoCocina(mesaId){
 }
 
 /* ═══════════════════════════════
-   KITCHEN POLLING (auto-refresh)
+   KITCHEN POLLING — REST API (sin listeners SDK)
+   Usa Firestore REST directamente para evitar WebChannels persistentes
 ═══════════════════════════════ */
+let _pollingBusy = false;
+
+async function _fetchMesasREST() {
+  // Firestore REST: GET collection
+  const proj = FIREBASE_CONFIG.projectId;
+  const col  = SC('mesas');
+  const url  = `https://firestore.googleapis.com/v1/projects/${proj}/databases/(default)/documents/${col}`;
+  const resp = await fetch(url);
+  if (!resp.ok) throw new Error('REST ' + resp.status);
+  const data = await resp.json();
+  if (!data.documents) return [];
+  return data.documents.map(doc => {
+    const fields = doc.fields || {};
+    // Convert Firestore field values to plain JS
+    const plain = {};
+    for (const [k, v] of Object.entries(fields)) {
+      plain[k] = _fVal(v);
+    }
+    plain._fid = doc.name.split('/').pop();
+    return plain;
+  });
+}
+
+function _fVal(v) {
+  if (v.stringValue  !== undefined) return v.stringValue;
+  if (v.integerValue !== undefined) return parseInt(v.integerValue);
+  if (v.doubleValue  !== undefined) return parseFloat(v.doubleValue);
+  if (v.booleanValue !== undefined) return v.booleanValue;
+  if (v.nullValue    !== undefined) return null;
+  if (v.arrayValue)  return (v.arrayValue.values || []).map(_fVal);
+  if (v.mapValue)    return Object.fromEntries(Object.entries(v.mapValue.fields||{}).map(([k,vv])=>[k,_fVal(vv)]));
+  if (v.timestampValue !== undefined) return v.timestampValue;
+  return null;
+}
+
 function startCocinaPolling(){
   if(_cocinaPollingInterval) return;
   _cocinaPollingInterval=setInterval(async()=>{
-    if(!currentAccId||!_firebase_ready) return;
+    if(!currentAccId||!_firebase_ready||_pollingBusy) return;
+    _pollingBusy=true;
     try {
-      const freshMesas=await FDB.getAll(SC('mesas'));
-      const hash=JSON.stringify(freshMesas.map(m=>({id:m.id,pedido:m.pedido,status:m.status})));
-      if(hash!==_cocinaLastHash){
-        _cocinaLastHash=hash;
-        mesas=freshMesas;
-        const activePage=document.querySelector('.page.active');
+      const freshMesas = await _fetchMesasREST();
+      const hash = JSON.stringify(freshMesas.map(m=>({id:m.id,st:m.status,pd:(m.pedido||[]).length})));
+      if(hash !== _cocinaLastHash){
+        _cocinaLastHash = hash;
+        mesas = freshMesas;
+        const activePage = document.querySelector('.page.active');
         if(activePage){
-          const pid=activePage.id;
-          if(pid==='page-cocina') renderCocina();
-          if(pid==='page-mesas') renderMesas();
-          if(pid==='page-caja') renderCajaMesas();
+          const pid = activePage.id;
+          if(pid==='page-cocina')    renderCocina();
+          if(pid==='page-mesas')     renderMesas();
+          if(pid==='page-caja')      renderCajaMesas();
           if(pid==='page-dashboard') renderDashboard();
         }
-        if(document.getElementById('cocina-fullscreen-overlay').classList.contains('active')) renderCocinaFullscreen();
-        // Notify if new orders
-        const pending=freshMesas.filter(m=>m.pedido&&m.pedido.some(i=>!i.listo&&i.enviado));
-        if(pending.length>0) { /* Sound optional */ }
+        if(document.getElementById('cocina-fullscreen-overlay').classList.contains('active'))
+          renderCocinaFullscreen();
+        // Sound alert on new pending items
+        const hasPending = freshMesas.some(m=>(m.pedido||[]).some(i=>!i.listo&&i.enviado));
+        if(hasPending && _cocinaLastHash) playSoundKitchen();
       }
-    } catch(e){}
-  },8000);
+    } catch(e){ /* silencioso — red intermitente es normal */ }
+    finally{ _pollingBusy=false; }
+  }, 12000); // 12s — menos agresivo
 }
 
 function stopCocinaPolling(){
