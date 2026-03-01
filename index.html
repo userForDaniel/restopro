@@ -716,47 +716,9 @@ html,body{height:100%;font-family:'DM Sans',sans-serif;background:var(--bg);colo
     <div id="rest-accounts-grid" class="row g-3"></div>
   </div>
 
-  <!-- ★ AJUSTES ★ -->
+  <!-- ★ AJUSTES ★ (contenido dinámico según rol) -->
   <div id="page-ajustes" class="page">
-    <div class="row g-3">
-      <div class="col-lg-6">
-        <div class="card p-4">
-          <h6 style="font-weight:800;margin-bottom:16px"><i class="fas fa-palette" style="color:var(--primary)"></i> Color del Sistema</h6>
-          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:16px" id="colorSwatches"></div>
-          <label class="form-label-custom">Color Personalizado</label>
-          <div style="display:flex;gap:8px;align-items:center">
-            <input type="color" id="custom-color" value="#e85d04" style="width:44px;height:36px;border-radius:8px;border:1.5px solid var(--border);cursor:pointer;padding:2px">
-            <button class="btn-primary-custom" onclick="applyCustomColor()"><i class="fas fa-check"></i> Aplicar</button>
-          </div>
-        </div>
-      </div>
-      <div class="col-lg-6">
-        <div class="card p-4">
-          <h6 style="font-weight:800;margin-bottom:16px"><i class="fas fa-store" style="color:var(--primary)"></i> Datos del Restaurante</h6>
-          <div class="mb-3"><label class="form-label-custom">Nombre</label><input type="text" class="form-control-custom" id="rest-name"></div>
-          <div class="mb-3"><label class="form-label-custom">Teléfono</label><input type="text" class="form-control-custom" id="rest-phone"></div>
-          <div class="mb-3">
-            <label class="form-label-custom">Moneda</label>
-            <select class="form-select-custom" id="rest-currency">
-              <option value="$">$ Dólar</option><option value="S/">S/ Sol Peruano</option>
-              <option value="€">€ Euro</option><option value="Bs">Bs Bolivar</option>
-              <option value="COP">COP Peso Col</option><option value="ARS">ARS Peso Arg</option>
-              <option value="MXN">MXN Peso Mex</option>
-            </select>
-          </div>
-          <button class="btn-primary-custom" onclick="saveAjustes()"><i class="fas fa-save"></i> Guardar</button>
-        </div>
-      </div>
-      <div class="col-12">
-        <div class="card p-4">
-          <h6 style="font-weight:800;margin-bottom:12px"><i class="fas fa-database" style="color:var(--primary)"></i> Datos del Sistema</h6>
-          <div style="display:flex;gap:10px;flex-wrap:wrap">
-            <button class="btn-outline-custom" onclick="exportData()"><i class="fas fa-download"></i> Exportar JSON</button>
-            <button class="btn-danger-custom" onclick="if(confirm('¿Resetear TODO? No hay vuelta atrás.'))resetData()"><i class="fas fa-trash"></i> Resetear Todo</button>
-          </div>
-        </div>
-      </div>
-    </div>
+    <div class="row g-3" id="ajustes-wrap"></div>
   </div>
 
 </main>
@@ -1171,6 +1133,41 @@ const FDB = {
 /* ═══════════════════════════════
    DATA — en memoria (cache local)
 ═══════════════════════════════ */
+
+/* ═══════════════════════════════════════════════
+   AUDIO ENGINE — Web Audio API (sin URLs externas)
+═══════════════════════════════════════════════ */
+let _audioCtx = null;
+let _customSounds = { cart:'', kitchen:'', cobro:'' };
+
+function _actx() {
+  if (!_audioCtx) _audioCtx = new (window.AudioContext||window.webkitAudioContext)();
+  if (_audioCtx.state==='suspended') _audioCtx.resume();
+  return _audioCtx;
+}
+function _tone(freq, start, dur, type='sine', vol=0.25) {
+  try {
+    const ctx=_actx(), o=ctx.createOscillator(), g=ctx.createGain();
+    o.connect(g); g.connect(ctx.destination);
+    o.type=type; o.frequency.value=freq;
+    g.gain.setValueAtTime(vol, ctx.currentTime+start);
+    g.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime+start+dur);
+    o.start(ctx.currentTime+start); o.stop(ctx.currentTime+start+dur+0.01);
+  } catch(e){}
+}
+
+// 🛒 Pop suave al agregar al carrito
+function _sfxCart()    { _tone(660,0,.15,'sine',.28); _tone(880,.07,.18,'sine',.15); }
+// 👨‍🍳 Acorde ascendente — nuevo pedido en cocina
+function _sfxKitchen() { [523,659,784,1047].forEach((f,i)=>_tone(f,i*.09,.4,'triangle',.22)); }
+// 💰 Caja registradora — cobro exitoso
+function _sfxCobro()   { [784,1047,1319].forEach((f,i)=>_tone(f,i*.07,.35,'sine',.2)); }
+
+function playSoundCart()    { _customSounds.cart    ? new Audio(_customSounds.cart).play().catch(()=>_sfxCart())    : _sfxCart(); }
+function playSoundKitchen() { _customSounds.kitchen ? new Audio(_customSounds.kitchen).play().catch(()=>_sfxKitchen()) : _sfxKitchen(); }
+function playSoundCobro()   { _customSounds.cobro   ? new Audio(_customSounds.cobro).play().catch(()=>_sfxCobro())   : _sfxCobro(); }
+function testSound(type)    { if(type==='cart') playSoundCart(); else if(type==='kitchen') playSoundKitchen(); else playSoundCobro(); }
+
 const MASTER_USER = { username:'admin', password:'admin123', role:'master', name:'Master Admin' };
 
 let restAccounts = [];
@@ -1211,35 +1208,30 @@ const fmtDate= d  => { try{ return new Date(d+'T12:00:00').toLocaleDateString('e
    PERSIST — Escribe en Firestore
    Cada función guarda SOLO la colección que cambió
 ═══════════════════════════════════════════════ */
+// Cada restaurante guarda sus datos en colecciones separadas: mesas_ACCID, etc.
+function SC(base) { return currentAccId ? base+'_'+currentAccId : base; }
+
 function persist(collections) {
-  // Si no se especifica, guarda todo
   const all = collections || ['cuentas','menuCats','platos','mesas','ventas','gastos'];
   const map = {
-    cuentas: restAccounts, menuCats, platos,
-    mesas, ventas, gastos
+    cuentas:  { arr: restAccounts, col: 'cuentas' },
+    menuCats: { arr: menuCats,     col: SC('menuCats') },
+    platos:   { arr: platos,       col: SC('platos') },
+    mesas:    { arr: mesas,        col: SC('mesas') },
+    ventas:   { arr: ventas,       col: SC('ventas') },
+    gastos:   { arr: gastos,       col: SC('gastos') },
   };
-  all.forEach(col => {
-    if(map[col] !== undefined) {
-      FDB.saveArray(col, map[col])
-        .catch(e => console.error('persist error:', col, e));
-    }
+  all.forEach(key => {
+    if(map[key]) FDB.saveArray(map[key].col, map[key].arr).catch(e=>console.error('persist:',key,e));
   });
 }
-
-// Guardar ajustes (doc único)
 function persistAjustes() {
-  FDB.set('ajustes', 'config', ajustes)
-    .catch(e => console.error('persistAjustes error:', e));
-  DB.save('rp_ajustes_color', ajustes.color); // cache color local
+  const col = currentAccId ? 'ajustes_'+currentAccId : 'ajustes_master';
+  FDB.set(col, 'config', ajustes).catch(e=>console.error('persistAjustes:',e));
+  DB.save('rp_color_'+(currentAccId||'master'), ajustes.color);
 }
-
-// Guardar solo mesas (más frecuente — pedidos, estados)
-function persistMesas() { FDB.saveArray('mesas', mesas).catch(e=>console.error(e)); }
-
-// Guardar solo ventas
-function persistVentas() { FDB.saveArray('ventas', ventas).catch(e=>console.error(e)); }
-
-// Guardar solo cuentas (usuarios, licencias)
+function persistMesas()   { FDB.saveArray(SC('mesas'),   mesas).catch(e=>console.error(e)); }
+function persistVentas()  { FDB.saveArray(SC('ventas'),  ventas).catch(e=>console.error(e)); }
 function persistCuentas() { FDB.saveArray('cuentas', restAccounts).catch(e=>console.error(e)); }
 
 function toast(msg, type='info'){
@@ -1347,12 +1339,17 @@ function doLogin(){
   launchApp();
 }
 
-function launchApp(){
+async function launchApp(){
   document.getElementById('loginScreen').style.display='none';
   document.getElementById('appScreen').style.display='block';
   buildSidebar(); buildTopbar();
-  applyColor(ajustes.color||'#e85d04');
-  // Navigate to first appropriate page
+  if (currentAccId) {
+    await loadRestaurantData(currentAccId);
+  } else {
+    // Master: color guardado localmente
+    const savedColor = DB.load('rp_color_master');
+    applyColorSilent(savedColor || '#e85d04');
+  }
   if(isMaster()) navigate('admin');
   else if(isCocina()) navigate('cocina');
   else navigate('dashboard');
@@ -1400,6 +1397,11 @@ function buildSidebar(){
         <div class="nav-item" onclick="navigate('menu')"><span class="nav-icon"><i class="fas fa-utensils"></i></span>Menú / Platos</div>
         <div class="nav-item" onclick="navigate('balance')"><span class="nav-icon"><i class="fas fa-wallet"></i></span>Gastos / Balance</div>
         <div class="nav-section-label">Sistema</div>
+        <div class="nav-item" onclick="navigate('ajustes')"><span class="nav-icon"><i class="fas fa-gear"></i></span>Ajustes</div>`;
+    }
+    // Master also gets ajustes for color
+    if(isMaster()){
+      html+=`<div class="nav-section-label">Sistema</div>
         <div class="nav-item" onclick="navigate('ajustes')"><span class="nav-icon"><i class="fas fa-gear"></i></span>Ajustes</div>`;
     }
   }
@@ -1614,6 +1616,7 @@ function addToPedido(platoId){
   const existing=pedidoItems.find(i=>i.platoId===platoId&&!i.enviado);
   if(existing){ existing.qty++; }
   else { pedidoItems.push({id:nextId(),platoId,nombre:p.nombre,precio:p.precio,qty:1,listo:false,enviado:false}); }
+  playSoundCart();
   renderPedidoItems();
 }
 
@@ -1650,6 +1653,7 @@ function enviarPedido(){
   const nuevos=pedidoItems.map(i=>({...i,enviado:true,nota,meseroId:currentUser.username,meseroName:currentUser.name,enviadoAt:Date.now()}));
   m.pedido=[...(m.pedido||[]),...nuevos];
   if(m.status==='libre'||m.status==='ocupada') m.status='ocupada';
+  playSoundKitchen();
   persistMesas();
   closeModal('pedido-modal');
   renderMesas();
@@ -1799,6 +1803,7 @@ function cobrarMesa(){
   ventas.push({id:nextId(),date:today(),mesaId:m.id,mesaNum:m.num,items:items.map(i=>({nombre:i.nombre,qty:i.qty,precio:i.precio})),total,payType,costo,cajeroId:currentUser.username,cajeroName:currentUser.name,status:'cobrada'});
   // Reset mesa
   m.status='libre'; m.pedido=[]; m.openedAt=null;
+  playSoundCobro();
   persist(['ventas','mesas']); cajaActiveMesaId=null;
   renderCaja(); renderMesas();
   toast('Mesa '+m.num+' cobrada ✓ · '+curr(total),'success');
@@ -2238,12 +2243,93 @@ const colorPalette=[
   {name:'Ámbar',color:'#f59e0b'},{name:'Marrón',color:'#92400e'},{name:'Pizarra',color:'#475569'}
 ];
 
+function _colorSwatchesHtml(){
+  return colorPalette.map(cp=>
+    '<div title="'+cp.name+'"><div class="color-swatch '+(ajustes.color===cp.color?'active':'')+
+    '" style="background:'+cp.color+'" onclick="applyColorSwatch(\''+cp.color+'\',this)"></div>'+
+    '<div style="font-size:9px;color:var(--text-muted);text-align:center;margin-top:2px;font-weight:600">'+cp.name+'</div></div>'
+  ).join('');
+}
+function _colorCard(){
+  return '<div class="col-lg-6"><div class="card p-4">'+
+    '<h6 style="font-weight:800;margin-bottom:16px"><i class="fas fa-palette" style="color:var(--primary)"></i> Color del Sistema</h6>'+
+    '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:16px" id="colorSwatches"></div>'+
+    '<label class="form-label-custom">Color Personalizado</label>'+
+    '<div style="display:flex;gap:8px;align-items:center">'+
+    '<input type="color" id="custom-color" value="'+(ajustes.color||'#e85d04')+'" style="width:44px;height:36px;border-radius:8px;border:1.5px solid var(--border);cursor:pointer;padding:2px">'+
+    '<button class="btn-primary-custom" onclick="applyCustomColor()"><i class="fas fa-check"></i> Aplicar</button>'+
+    '</div></div></div>';
+}
+
 function initAjustes(){
-  document.getElementById('rest-name').value=ajustes.name||'';
-  document.getElementById('rest-phone').value=ajustes.phone||'';
-  document.getElementById('rest-currency').value=ajustes.currency||'$';
+  const wrap=document.getElementById('ajustes-wrap');
+  const cur=ajustes.currency||'$';
+  const monedas=[['$','$ Dólar'],['S/','S/ Sol Peruano'],['€','€ Euro'],['Bs','Bs Bolivar'],['COP','COP Peso Col'],['ARS','ARS Peso Arg'],['MXN','MXN Peso Mex']];
+  const monOpts=monedas.map(([v,l])=>'<option value="'+v+'" '+(cur===v?'selected':'')+'>'+l+'</option>').join('');
+
+  if(isMaster()){
+    wrap.innerHTML=_colorCard()+
+    '<div class="col-lg-6"><div class="card p-4">'+
+    '<h6 style="font-weight:800;margin-bottom:14px"><i class="fas fa-crown" style="color:#f59e0b"></i> Panel Master</h6>'+
+    '<div style="background:#fffbeb;border:1.5px solid #fde68a;border-radius:10px;padding:12px;font-size:12.5px;color:#78350f;font-weight:600;margin-bottom:16px">'+
+    '<i class="fas fa-info-circle"></i> El color aquí es solo para tu panel. Cada restaurante tiene su propio color y configuración completamente independiente.</div>'+
+    '<div style="display:flex;gap:8px;flex-wrap:wrap">'+
+    '<button class="btn-outline-custom" onclick="exportData()"><i class="fas fa-download"></i> Exportar datos</button>'+
+    '<button class="btn-danger-custom" onclick="if(confirm(\'¿Recargar?\'))resetData()"><i class="fas fa-sync"></i> Recargar</button>'+
+    '</div></div></div>';
+  } else {
+    // Admin restaurante: color + datos + sonidos + usuarios
+    wrap.innerHTML=_colorCard()+
+    '<div class="col-lg-6"><div class="card p-4">'+
+    '<h6 style="font-weight:800;margin-bottom:16px"><i class="fas fa-store" style="color:var(--primary)"></i> Datos del Restaurante</h6>'+
+    '<div class="mb-3"><label class="form-label-custom">Nombre</label><input type="text" class="form-control-custom" id="rest-name" value="'+(ajustes.name||'')+'"></div>'+
+    '<div class="mb-3"><label class="form-label-custom">Teléfono</label><input type="text" class="form-control-custom" id="rest-phone" value="'+(ajustes.phone||'')+'"></div>'+
+    '<div class="mb-3"><label class="form-label-custom">Moneda</label><select class="form-select-custom" id="rest-currency">'+monOpts+'</select></div>'+
+    '<button class="btn-primary-custom" onclick="saveAjustes()"><i class="fas fa-save"></i> Guardar</button>'+
+    '</div></div>'+
+
+    '<div class="col-lg-6"><div class="card p-4">'+
+    '<h6 style="font-weight:800;margin-bottom:14px"><i class="fas fa-volume-up" style="color:var(--primary)"></i> Sonidos del Sistema</h6>'+
+    '<div style="font-size:12px;color:var(--text-muted);margin-bottom:14px">Deja vacío para sonidos integrados. O pega una URL .mp3/.wav.</div>'+
+    '<div class="mb-2"><label class="form-label-custom">🛒 Al agregar al carrito</label>'+
+    '<div style="display:flex;gap:6px"><input type="text" class="form-control-custom" id="snd-cart" value="'+(ajustes.sndCart||'')+'" placeholder="URL .mp3 o vacío">'+
+    '<button class="btn-gray-custom" onclick="testSound(\'cart\')" title="Probar"><i class="fas fa-play"></i></button></div></div>'+
+    '<div class="mb-2"><label class="form-label-custom">👨‍🍳 Nuevo pedido en cocina</label>'+
+    '<div style="display:flex;gap:6px"><input type="text" class="form-control-custom" id="snd-kitchen" value="'+(ajustes.sndKitchen||'')+'" placeholder="URL .mp3 o vacío">'+
+    '<button class="btn-gray-custom" onclick="testSound(\'kitchen\')" title="Probar"><i class="fas fa-play"></i></button></div></div>'+
+    '<div class="mb-2"><label class="form-label-custom">💰 Cobro exitoso</label>'+
+    '<div style="display:flex;gap:6px"><input type="text" class="form-control-custom" id="snd-cobro" value="'+(ajustes.sndCobro||'')+'" placeholder="URL .mp3 o vacío">'+
+    '<button class="btn-gray-custom" onclick="testSound(\'cobro\')" title="Probar"><i class="fas fa-play"></i></button></div></div>'+
+    '<button class="btn-primary-custom mt-2" onclick="saveSonidos()"><i class="fas fa-save"></i> Guardar Sonidos</button>'+
+    '</div></div>'+
+
+    '<div class="col-12"><div class="card p-4">'+
+    '<div class="d-flex justify-content-between align-items-center mb-3">'+
+    '<h6 style="font-weight:800;margin:0"><i class="fas fa-users" style="color:var(--primary)"></i> Usuarios de mi Restaurante</h6>'+
+    '<button class="btn-primary-custom" onclick="openAddMyUser()" style="padding:7px 13px;font-size:12px"><i class="fas fa-plus"></i> Agregar</button></div>'+
+    '<div id="my-users-list"></div>'+
+    '<div id="my-add-user-form" style="display:none;background:#f9f9f9;border-radius:10px;padding:14px;margin-top:12px">'+
+    '<div style="font-weight:800;font-size:13px;margin-bottom:10px">Nuevo Usuario</div>'+
+    '<div class="row g-2">'+
+    '<div class="col-md-3"><label class="form-label-custom">Nombre</label><input type="text" class="form-control-custom" id="myu-nombre" placeholder="Juan Pérez"></div>'+
+    '<div class="col-md-3"><label class="form-label-custom">Usuario *</label><input type="text" class="form-control-custom" id="myu-user" placeholder="juan123"></div>'+
+    '<div class="col-md-3"><label class="form-label-custom">Contraseña *</label><input type="password" class="form-control-custom" id="myu-pass" placeholder="••••••"></div>'+
+    '<div class="col-md-3"><label class="form-label-custom">Rol *</label>'+
+    '<select class="form-select-custom" id="myu-rol">'+
+    '<option value="cajero">Cajero</option><option value="mesero">Mesero</option><option value="cocina">Cocina</option>'+
+    '</select></div>'+
+    '<div class="col-12 d-flex gap-2 mt-1">'+
+    '<button class="btn-primary-custom" onclick="saveMyUser()"><i class="fas fa-save"></i> Guardar</button>'+
+    '<button class="btn-gray-custom" onclick="document.getElementById(\'my-add-user-form\').style.display=\'none\'">Cancelar</button>'+
+    '</div></div></div>'+
+    '<div style="margin-top:14px;padding-top:14px;border-top:1px solid var(--border);display:flex;gap:8px;flex-wrap:wrap">'+
+    '<button class="btn-outline-custom" onclick="exportData()"><i class="fas fa-download"></i> Exportar datos</button>'+
+    '<button class="btn-danger-custom" onclick="if(confirm(\'¿Recargar?\'))resetData()"><i class="fas fa-sync"></i> Recargar</button>'+
+    '</div></div></div>';
+    renderMyUsers();
+  }
   const sw=document.getElementById('colorSwatches');
-  sw.innerHTML=colorPalette.map(c=>'<div title="'+c.name+'"><div class="color-swatch '+(ajustes.color===c.color?'active':'')+'" style="background:'+c.color+'" onclick="applyColorSwatch(\''+c.color+'\',this)"></div><div style="font-size:9px;color:var(--text-muted);text-align:center;margin-top:2px;font-weight:600">'+c.name+'</div></div>').join('');
+  if(sw) sw.innerHTML=_colorSwatchesHtml();
 }
 
 function applyColorSwatch(color,el){
@@ -2253,8 +2339,7 @@ function applyColorSwatch(color,el){
 }
 function applyCustomColor(){ applyColor(document.getElementById('custom-color').value); }
 
-function applyColor(color){
-  ajustes.color=color;
+function _applyColorCSS(color){
   const r=document.documentElement;
   r.style.setProperty('--primary',color);
   r.style.setProperty('--primary-light',color+'18');
@@ -2262,14 +2347,81 @@ function applyColor(color){
   const num=parseInt(hex,16);
   const dk=Math.max(0,num-0x222222);
   r.style.setProperty('--primary-dark','#'+dk.toString(16).padStart(6,'0'));
-  persistAjustes();
 }
+// Silent: solo aplica CSS, no guarda (para carga inicial)
+function applyColorSilent(color){ ajustes.color=color; _applyColorCSS(color); }
+// Con guardado: para cuando el usuario cambia el color manualmente
+function applyColor(color){ ajustes.color=color; _applyColorCSS(color); persistAjustes(); }
 
 function saveAjustes(){
-  ajustes.name=document.getElementById('rest-name').value;
+  ajustes.name=document.getElementById('rest-name').value||ajustes.name;
   ajustes.phone=document.getElementById('rest-phone').value;
   ajustes.currency=document.getElementById('rest-currency').value;
-  persistAjustes(); toast('Configuración guardada','success');
+  persistAjustes(); toast('Configuración guardada ✓','success');
+}
+
+function saveSonidos(){
+  ajustes.sndCart   =document.getElementById('snd-cart').value.trim();
+  ajustes.sndKitchen=document.getElementById('snd-kitchen').value.trim();
+  ajustes.sndCobro  =document.getElementById('snd-cobro').value.trim();
+  _customSounds.cart   =ajustes.sndCart;
+  _customSounds.kitchen=ajustes.sndKitchen;
+  _customSounds.cobro  =ajustes.sndCobro;
+  persistAjustes(); toast('Sonidos guardados ✓','success');
+}
+
+// ── Gestión de usuarios del restaurante (Admin Rest) ──
+function renderMyUsers(){
+  const el=document.getElementById('my-users-list'); if(!el) return;
+  const acc=restAccounts.find(a=>a.id===currentAccId); if(!acc) return;
+  const users=(acc.users||[]).filter(u=>u.role!=='admin_rest');
+  if(!users.length){
+    el.innerHTML='<div style="text-align:center;padding:16px;color:var(--text-muted);font-size:13px">Sin usuarios. Agrega meseros, cajeros o cocina.</div>';
+    return;
+  }
+  const icons={cajero:'cash-register',mesero:'walking',cocina:'fire'};
+  el.innerHTML='<div style="display:flex;flex-direction:column;gap:7px">'+
+    users.map(u=>'<div style="display:flex;align-items:center;gap:10px;padding:10px 12px;background:#f9f9f9;border-radius:10px">'+
+      '<div style="width:34px;height:34px;border-radius:9px;background:'+(roleColors[u.role]||'#888')+';display:grid;place-items:center;color:#fff;font-size:12px;flex-shrink:0">'+
+      '<i class="fas fa-'+(icons[u.role]||'user')+'"></i></div>'+
+      '<div style="flex:1"><div style="font-weight:700;font-size:13px">'+(u.name||u.username)+'</div>'+
+      '<div style="font-size:10.5px;color:var(--text-muted)">@'+u.username+' · '+(roleLabels[u.role]||u.role)+'</div></div>'+
+      '<button class="btn-danger-custom" style="padding:4px 10px;font-size:11px" onclick="deleteMyUser(this.dataset.uid)" data-uid="'+u.id+'"><i class="fas fa-trash"></i></button>'+
+      '</div>').join('')+'</div>';
+}
+
+function openAddMyUser(){
+  ['myu-nombre','myu-user','myu-pass'].forEach(f=>{ const el=document.getElementById(f); if(el) el.value=''; });
+  const rol=document.getElementById('myu-rol'); if(rol) rol.value='mesero';
+  const form=document.getElementById('my-add-user-form');
+  if(form) form.style.display='block';
+}
+
+function saveMyUser(){
+  const username=(document.getElementById('myu-user')||{value:''}).value.trim();
+  const pass=(document.getElementById('myu-pass')||{value:''}).value;
+  const nombre=(document.getElementById('myu-nombre')||{value:''}).value.trim();
+  const rol=(document.getElementById('myu-rol')||{value:'mesero'}).value;
+  if(!username||!pass) return toast('Usuario y contraseña requeridos','error');
+  // Check unique across all accounts
+  for(const acc of restAccounts){
+    if(acc.users&&acc.users.find(u=>u.username===username))
+      return toast('Ese usuario ya existe','error');
+  }
+  const acc=restAccounts.find(a=>a.id===currentAccId); if(!acc) return;
+  if(!acc.users) acc.users=[];
+  acc.users.push({id:nextId(),username,password:pass,name:nombre||username,role:rol});
+  persistCuentas(); renderMyUsers();
+  const form=document.getElementById('my-add-user-form');
+  if(form) form.style.display='none';
+  toast('Usuario creado ✓','success');
+}
+
+function deleteMyUser(userId){
+  if(!confirm('¿Eliminar este usuario?')) return;
+  const acc=restAccounts.find(a=>a.id===currentAccId); if(!acc) return;
+  acc.users=acc.users.filter(u=>u.id!==userId);
+  persistCuentas(); renderMyUsers(); toast('Usuario eliminado');
 }
 
 function exportData(){
@@ -2299,30 +2451,42 @@ async function loadAllData() {
   showLoadingOverlay(true, 'Conectando con Firebase...');
   try {
     await initFirebase();
-    showLoadingOverlay(true, 'Cargando datos...');
-    const [cuentas, cats, pla, mes, ven, gas, ajDoc] = await Promise.all([
-      FDB.getAll('cuentas'),
-      FDB.getAll('menuCats'),
-      FDB.getAll('platos'),
-      FDB.getAll('mesas'),
-      FDB.getAll('ventas'),
-      FDB.getAll('gastos'),
-      FDB.getDoc('ajustes', 'config')
-    ]);
-    restAccounts = cuentas;
-    menuCats     = cats;
-    platos       = pla;
-    mesas        = mes;
-    ventas       = ven;
-    gastos       = gas;
-    if (ajDoc) { delete ajDoc._fid; ajustes = ajDoc; }
+    showLoadingOverlay(true, 'Cargando cuentas...');
+    restAccounts = await FDB.getAll('cuentas');
     _dataLoaded  = true;
     showLoadingOverlay(false);
-    if (ajustes.color) applyColor(ajustes.color);
   } catch(e) {
     showLoadingOverlay(false);
     console.error('Firebase load error:', e);
     toast('Error conectando con Firebase. Revisa la consola.', 'error');
+  }
+}
+
+// Carga los datos específicos del restaurante (después del login)
+async function loadRestaurantData(accId) {
+  showLoadingOverlay(true, 'Cargando restaurante...');
+  try {
+    const [cats, pla, mes, ven, gas, ajDoc] = await Promise.all([
+      FDB.getAll('menuCats_'+accId),
+      FDB.getAll('platos_'+accId),
+      FDB.getAll('mesas_'+accId),
+      FDB.getAll('ventas_'+accId),
+      FDB.getAll('gastos_'+accId),
+      FDB.getDoc('ajustes_'+accId, 'config')
+    ]);
+    menuCats = cats; platos = pla; mesas = mes; ventas = ven; gastos = gas;
+    if (ajDoc) { delete ajDoc._fid; ajustes = ajDoc; }
+    else ajustes = { name:'Mi Restaurante', phone:'', currency:'$', color:'#e85d04' };
+    // Sync custom sound URLs into engine
+    _customSounds.cart    = ajustes.sndCart    || '';
+    _customSounds.kitchen = ajustes.sndKitchen || '';
+    _customSounds.cobro   = ajustes.sndCobro   || '';
+    showLoadingOverlay(false);
+    if (ajustes.color) applyColorSilent(ajustes.color);
+  } catch(e) {
+    showLoadingOverlay(false);
+    console.error('loadRestaurantData error:', e);
+    toast('Error cargando datos del restaurante', 'error');
   }
 }
 
